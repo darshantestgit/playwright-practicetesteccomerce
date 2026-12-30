@@ -12,16 +12,21 @@ permissions:
 
 jobs:
 
-  # ==================================
+  # =====================================
   # JOB 1: Execute Playwright Tests
-  # ==================================
+  # =====================================
 
   test:
-    timeout-minutes: 60
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    outputs:
+      passed: ${{ steps.results.outputs.passed }}
+      failed: ${{ steps.results.outputs.failed }}
+      total: ${{ steps.results.outputs.total }}
+      report_available: ${{ steps.pages_artifact.outcome == 'success' }}
 
     steps:
-
       - name: Checkout Code
         uses: actions/checkout@v4
 
@@ -39,6 +44,47 @@ jobs:
       - name: Run Playwright Tests
         run: npx playwright test
 
+      # Extract actual execution counts
+      - name: Extract Test Results
+        id: results
+        if: ${{ !cancelled() }}
+        run: |
+          node <<'NODE'
+          const fs = require('fs');
+
+          if (!fs.existsSync('test-results.json')) {
+            console.log('JSON report not found');
+            process.exit(0);
+          }
+
+          const report = JSON.parse(
+            fs.readFileSync('test-results.json', 'utf8')
+          );
+
+          const stats = report.stats || {};
+
+          const passed = stats.expected ?? 0;
+          const failed = stats.unexpected ?? 0;
+          const flaky = stats.flaky ?? 0;
+          const skipped = stats.skipped ?? 0;
+
+          const total = passed + failed + flaky + skipped;
+
+          const output = [
+            `passed=${passed}`,
+            `failed=${failed}`,
+            `total=${total}`
+          ].join('\n');
+
+          fs.appendFileSync(
+            process.env.GITHUB_OUTPUT,
+            output + '\n'
+          );
+
+          console.log(output);
+          NODE
+
+      # Downloadable HTML report
       - name: Upload Playwright Report
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@v4
@@ -46,17 +92,20 @@ jobs:
           name: playwright-report
           path: playwright-report/
           retention-days: 30
+          if-no-files-found: warn
 
+      # Artifact required for GitHub Pages
       - name: Upload GitHub Pages Artifact
-        if: ${{ !cancelled() }}
+        id: pages_artifact
+        if: ${{ !cancelled() && hashFiles('playwright-report/index.html') != '' }}
         uses: actions/upload-pages-artifact@v3
         with:
           path: playwright-report/
 
 
-  # ==================================
-  # JOB 2: Deploy Report to GitHub Pages
-  # ==================================
+  # =====================================
+  # JOB 2: Deploy HTML Report
+  # =====================================
 
   deploy:
     needs: test
@@ -64,11 +113,12 @@ jobs:
     if: >-
       ${{
         always() &&
-        needs.test.result != 'cancelled' &&
+        needs.test.outputs.report_available == 'true' &&
         (
           (github.event_name == 'push' &&
            contains(fromJSON('["main","master"]'), github.ref_name)) ||
-          github.event_name == 'workflow_dispatch'
+          (github.event_name == 'workflow_dispatch' &&
+           contains(fromJSON('["main","master"]'), github.ref_name))
         )
       }}
 
@@ -86,15 +136,14 @@ jobs:
       page_url: ${{ steps.deployment.outputs.page_url }}
 
     steps:
-
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
 
 
-  # ==================================
+  # =====================================
   # JOB 3: Send Slack Notification
-  # ==================================
+  # =====================================
 
   notify:
     needs: [test, deploy]
@@ -104,7 +153,6 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-
       - name: Send Slack Notification
         uses: slackapi/slack-github-action@v4.1.0
 
@@ -115,6 +163,10 @@ jobs:
           payload: |
             text: |
               *Playwright Automation Test Results*
+
+              📊 *Total Tests:* ${{ needs.test.outputs.total || 'N/A' }}
+              ✅ *Passed Tests:* ${{ needs.test.outputs.passed || 'N/A' }}
+              ❌ *Failed Tests:* ${{ needs.test.outputs.failed || 'N/A' }}
 
               *Test Job:* ${{ needs.test.result }}
               *Deployment:* ${{ needs.deploy.result }}
